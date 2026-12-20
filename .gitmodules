@@ -1,0 +1,3 @@
+[submodule "thermalright-trcc-linux"]
+	path = thermalright-trcc-linux
+	url = git@github.com:Hygdrasil/thermalright-trcc-linux.git
