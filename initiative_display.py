@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import trcc
 import websockets
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
@@ -31,14 +31,14 @@ def _arguments() -> argparse.Namespace:
         "device_key",
         nargs="?",
         default=None,
-        help="TRCC LCD device key, for example 0402:3922 (from `trcc detect`).",
+        help="LCD device key, for example 0402:3922 (default: the only connected LCD).",
     )
     parser.add_argument("--ws-url", default=DEFAULT_WS_URL,
                         help=f"pnp_map WebSocket (default: {DEFAULT_WS_URL})")
     parser.add_argument("--image-url", default=DEFAULT_IMAGE_URL,
                         help=f"pnp_map image endpoint (default: {DEFAULT_IMAGE_URL})")
-    parser.add_argument("--trcc", default="trcc",
-                        help="TRCC executable name or path (default: trcc)")
+    parser.add_argument("--rotation", type=int, choices=(0, 90, 180, 270), default=0,
+                        help="Rotate the picture clockwise (default: 0).")
     parser.add_argument(
         "--background", default="#f5f5be",
         help="Startup background color as a hex value (default: #f5f5be).",
@@ -60,50 +60,19 @@ def _create_startup_image(path: Path, background: str) -> None:
     canvas.save(path, format="PNG")
 
 
-def _send_image(trcc_command: str, device_key: str, image_path: Path) -> None:
-    command = [trcc_command, "display", "send-image", device_key, str(image_path)]
-    result = subprocess.run(command, check=False)
-    if result.returncode:
-        raise RuntimeError(
-            f"TRCC could not display {image_path.name} on {device_key} "
-            f"(exit status {result.returncode})."
-        )
-
-
-def _detect_device_key(trcc_command: str) -> str:
-    result = subprocess.run(
-        [trcc_command, "status", "--json"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(
-            "Could not detect a TRCC LCD device with `trcc status --json`. "
-            f"{detail}"
-        )
-    try:
-        status = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise RuntimeError("TRCC returned invalid device status JSON.") from error
-
-    keys = [
-        device.get("key")
-        for device in status.get("lcd_devices", [])
-        if isinstance(device, dict) and isinstance(device.get("key"), str)
-    ]
+def _detect_device_key() -> str:
+    keys = trcc.list_devices()
     if not keys:
         raise RuntimeError(
-            "TRCC found no connected LCD. Run `trcc detect`, then "
-            "`trcc device connect <key>`."
+            "No supported Thermalright LCD found on USB. Check the cable and "
+            "the udev rule (packaging/udev/70-trcc-lcd.rules)."
         )
     if len(keys) > 1:
         raise RuntimeError(
-            "TRCC found multiple LCDs: " + ", ".join(keys) + ". "
+            "Found multiple LCDs: " + ", ".join(keys) + ". "
             "Pass the desired device key as an argument."
         )
-    print(f"Automatically selected TRCC LCD {keys[0]}.", flush=True)
+    print(f"Automatically selected LCD {keys[0]}.", flush=True)
     return keys[0]
 
 
@@ -142,7 +111,8 @@ def _fetch_image(url: str) -> tuple[bytes, str]:
     return data, _image_extension(content_type, data)
 
 
-async def _listen(args: argparse.Namespace, temp_dir: Path) -> None:
+async def _listen(args: argparse.Namespace, panel: trcc.Panel,
+                  temp_dir: Path) -> None:
     attempt = 0
     while True:
         try:
@@ -172,9 +142,8 @@ async def _listen(args: argparse.Namespace, temp_dir: Path) -> None:
                         )
                         image_path = temp_dir / f"initiative{extension}"
                         image_path.write_bytes(data)
-                        await asyncio.to_thread(
-                            _send_image, args.trcc, args.device_key, image_path
-                        )
+                        if not await asyncio.to_thread(panel.send_image, image_path):
+                            raise RuntimeError(f"the LCD did not take {image_path.name}")
                         print("Initiative image updated on the LCD.", flush=True)
                     except Exception as error:
                         print(f"Could not update the initiative image: {error}",
@@ -199,16 +168,23 @@ async def _run(args: argparse.Namespace) -> None:
     # Validate the user-supplied color before touching the device.
     ImageColor.getrgb(args.background)
     if args.device_key is None:
-        args.device_key = await asyncio.to_thread(_detect_device_key, args.trcc)
-    with tempfile.TemporaryDirectory(prefix="initiative-display-") as temporary:
-        temp_dir = Path(temporary)
-        startup_path = temp_dir / "startup.png"
-        _create_startup_image(startup_path, args.background)
-        await asyncio.to_thread(
-            _send_image, args.trcc, args.device_key, startup_path
-        )
-        print("Startup screen displayed; waiting for initiative updates.", flush=True)
-        await _listen(args, temp_dir)
+        args.device_key = await asyncio.to_thread(_detect_device_key)
+    # The panel is held open: trcc re-sends the current picture in the
+    # background, because the LCDs drop an image once frames stop arriving.
+    panel = await asyncio.to_thread(
+        trcc.open_panel, args.device_key, rotation=args.rotation
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="initiative-display-") as temporary:
+            temp_dir = Path(temporary)
+            startup_path = temp_dir / "startup.png"
+            _create_startup_image(startup_path, args.background)
+            if not await asyncio.to_thread(panel.send_image, startup_path):
+                raise RuntimeError("the LCD did not take the startup screen")
+            print("Startup screen displayed; waiting for initiative updates.", flush=True)
+            await _listen(args, panel, temp_dir)
+    finally:
+        await asyncio.to_thread(panel.close)
 
 
 def main() -> int:
