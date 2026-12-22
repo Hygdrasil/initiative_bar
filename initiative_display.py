@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import trcc
@@ -99,6 +100,16 @@ def _image_extension(content_type: str, data: bytes) -> str:
     raise ValueError(f"pnp_map returned an unsupported image type: {content_type}")
 
 
+def _image_url(base_url: str, background: str) -> str:
+    """Add the background query pnp_map requires (as ``rgb(r,g,b)``)."""
+    parts = urlsplit(base_url)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(key == "background" for key, _ in query):
+        red, green, blue = ImageColor.getrgb(background)[:3]
+        query.append(("background", f"rgb({red},{green},{blue})"))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 def _fetch_image(url: str) -> tuple[bytes, str]:
     request = Request(url, headers={"Accept": "image/png,image/jpeg,image/webp,image/bmp"})
     with urlopen(request, timeout=15) as response:
@@ -120,7 +131,9 @@ async def _listen(args: argparse.Namespace, panel: trcc.Panel,
                 args.ws_url,
                 open_timeout=10,
                 close_timeout=5,
-                ping_interval=20,
+                # pnp_map's WebSocket never answers pings, so keepalive pings
+                # would drop a healthy connection every ~40 s.
+                ping_interval=None,
             ) as socket:
                 print(f"Connected to pnp_map at {args.ws_url}.", flush=True)
                 attempt = 0
@@ -138,7 +151,7 @@ async def _listen(args: argparse.Namespace, panel: trcc.Panel,
 
                     try:
                         data, extension = await asyncio.to_thread(
-                            _fetch_image, args.image_url
+                            _fetch_image, _image_url(args.image_url, args.background)
                         )
                         image_path = temp_dir / f"initiative{extension}"
                         image_path.write_bytes(data)
