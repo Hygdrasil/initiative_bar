@@ -48,3 +48,15 @@ The bridge starts no pnp_map server, HTTP server, or extra background service.
 It holds the LCD open itself and re-sends the current picture in a background
 thread, because the panels drop an image once frames stop arriving. Only one
 program can hold the LCD at a time, so close TRCC (GUI or daemon) first.
+
+## License
+
+Copyright (C) 2026 Kai Winzker
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes without any warranty. See `LICENSE`.
+
+It uses `trcc-min` (the `thermalright-trcc-linux` submodule), which is also
+GPL-3.0-or-later.
